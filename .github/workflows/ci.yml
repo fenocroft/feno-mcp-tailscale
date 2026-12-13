@@ -1,0 +1,29 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+env:
+  CARGO_BUILD_JOBS: '3'
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-unknown-linux-musl
+      - run: cargo fmt --check
+      - run: cargo test --locked
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Verify static musl build and schema export
+        run: |
+          cargo build --release --locked --target x86_64-unknown-linux-musl
+          binary=target/x86_64-unknown-linux-musl/release/feno-mcp-tailscale
+          test -z "$(readelf -l "$binary" | grep INTERP || true)"
+          test -z "$(readelf -d "$binary" | grep '(NEEDED)' || true)"
+          "$binary" --tools-json | python3 -c 'import json, sys; tools=json.load(sys.stdin); assert len(tools)==5; assert len(json.dumps(tools, separators=(",", ":")).encode()) <= 780*4'
