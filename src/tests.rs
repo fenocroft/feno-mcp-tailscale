@@ -227,7 +227,7 @@ async fn tailscale_and_headscale_wiremock_test() {
         .respond_with(move |_: &wiremock::Request| {
             ResponseTemplate::new(200).set_body_json(json!({"routes":[{
                 "id":"7","node":{"id":"15"},"prefix":"10.20.0.0/24",
-                "advertised":route_state.load(Ordering::SeqCst) > 0,"enabled":false
+                "advertised":route_state.load(Ordering::SeqCst) > 0
             }]}))
         })
         .expect(3)
@@ -239,10 +239,14 @@ async fn tailscale_and_headscale_wiremock_test() {
         .expect(1)
         .mount(&server)
         .await;
-    Mock::given(method("GET")).and(path("/api/v1/node/15/routes"))
+    Mock::given(method("GET"))
+        .and(path("/api/v1/node/15/routes"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "routes":[{"id":"7","node":{"id":"15"},"prefix":"10.20.0.0/24","advertised":true,"enabled":false}]
-        }))).expect(1).mount(&server).await;
+            "routes":[{"id":"7","node":{"id":"15"},"prefix":"10.20.0.0/24","advertised":true}]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
     Mock::given(method("POST"))
         .and(path("/api/v1/routes/7/enable"))
         .and(header("authorization", "Bearer hs-test"))
@@ -351,6 +355,155 @@ async fn modern_headscale_merges_routes_and_expires_only_preauth_ids() {
         .await
         .unwrap();
     assert!(!expired.to_string().contains("mock-secret"));
+}
+
+#[tokio::test]
+async fn headscale_v0271_omitted_node_fields_and_first_route_approval() {
+    let server = MockServer::start().await;
+    let mesh = mesh(
+        &server,
+        Dialect::Headscale,
+        Auth::Key("synthetic".into()),
+        true,
+    );
+    let nodes = Mock::given(method("GET"))
+        .and(path("/api/v1/node"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "nodes":[{"id":"15","name":"router","online":true}]
+        })))
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/routes"))
+        .respond_with(
+            ResponseTemplate::new(404).set_body_json(json!({"code":5,"message":"Not Found"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let filter = json!({"offline_minutes":5});
+    let baseline = mesh
+        .poll_events("device.offline", &filter, None, None, 10)
+        .await
+        .unwrap();
+    assert!(baseline.events.is_empty());
+    drop(nodes);
+
+    let router = json!({
+        "id":"15","name":"router","lastSeen":"2024-11-25T12:00:00Z",
+        "availableRoutes":["10.20.0.0/24"]
+    });
+    Mock::given(method("GET"))
+        .and(path("/api/v1/node"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"nodes":[router]})))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/node/15"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"node":router})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/node/15/approve_routes"))
+        .and(body_json(json!({"routes":["10.20.0.0/24"]})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let list = mesh.call("list_devices", json!({})).await.unwrap();
+    assert_eq!(list["devices"][0]["online"], false);
+    assert_eq!(list["devices"][0]["enabled_routes"], json!([]));
+    let offline = mesh
+        .poll_events(
+            "device.offline",
+            &filter,
+            baseline.cursor.as_deref(),
+            None,
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(offline.events[0].data["device_id"], "15");
+    let approved = mesh
+        .call(
+            "authorize_or_tag_device",
+            json!({
+                "device_id":"15", "approve_routes":["10.20.0.0/24"]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(approved["approved_routes"], json!(["10.20.0.0/24"]));
+    assert_eq!(server.received_requests().await.unwrap().len(), 6);
+}
+
+#[tokio::test]
+async fn headscale_v0271_expiry_uses_numeric_owner_and_selects_by_key_id() {
+    let server = MockServer::start().await;
+    let mut mesh = mesh(
+        &server,
+        Dialect::Headscale,
+        Auth::Key("synthetic".into()),
+        true,
+    );
+    let missing_owner = Mock::given(method("GET"))
+        .and(path("/api/v1/preauthkey"))
+        .respond_with(
+            ResponseTemplate::new(500).set_body_json(json!({"code":2,"message":"user not found"})),
+        )
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    let error = mesh
+        .call("revoke_or_disable_key", json!({"key_id":"41"}))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("HEADSCALE_PREAUTH_USER"));
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    drop(missing_owner);
+
+    let owner = "9007199254740993";
+    let secret = "0123456789abcdef0123456789abcdef0123456789abcdef";
+    mesh.legacy_key_user = Some(owner.into());
+    Mock::given(method("GET"))
+        .and(path("/api/v1/preauthkey"))
+        .and(query_param("user", owner))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "preAuthKeys":[
+                {"id":"40","user":{"id":owner,"name":"operator"},"key":"other-key"},
+                {"id":"41","user":{"id":owner,"name":"operator"},"key":secret},
+                {"id":"42","user":{"id":"2","name":"unrelated"},"key":"wrong-owner-key"},
+                {"id":"43","user":{"id":owner},"key":"duplicate-first"},
+                {"id":"43","user":{"id":owner},"key":"duplicate-second"}
+            ]
+        })))
+        .expect(4)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/preauthkey/expire"))
+        .and(body_json(json!({"user":owner,"key":secret})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    for id in ["42", "43", "999", secret] {
+        let error = mesh
+            .call("revoke_or_disable_key", json!({"key_id":id}))
+            .await
+            .unwrap_err();
+        assert!(!format!("{error:#}").contains(secret));
+    }
+    let expired = mesh
+        .call("revoke_or_disable_key", json!({"key_id":"41"}))
+        .await
+        .unwrap();
+    assert_eq!(expired, json!({"key_id":"41","expired_or_revoked":true}));
+    assert_eq!(server.received_requests().await.unwrap().len(), 6);
 }
 
 #[tokio::test]

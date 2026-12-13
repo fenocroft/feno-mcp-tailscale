@@ -7,7 +7,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::devices::networks;
-use crate::{Dialect, Mesh, array, identifier, parse_network, valid_id};
+use crate::{
+    Dialect, Mesh, endpoint_unavailable, has_headscale_node_routes, identifier, parse_network,
+    proto_array, proto_bool, valid_id,
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -99,6 +102,12 @@ impl Mesh {
         let mut merged = None;
         if !routes.is_empty() {
             let state = self.api.get(&["device", id, "routes"], &[]).await?;
+            // Unlike protobuf lists, a missing SaaS enabled list is not evidence
+            // that no routes are approved.
+            ensure!(
+                state["enabledRoutes"].is_array(),
+                "backend did not report the enabled route list"
+            );
             merged = merge_routes(&state, "advertisedRoutes", "enabledRoutes", &routes)?;
         }
         let newly_authorized = authorize == Some(true) && authorized == Some(false);
@@ -151,7 +160,7 @@ impl Mesh {
         // Headscale only returns registered nodes; its registration endpoint accepts
         // an enrollment ID and a user, which are not interchangeable with a node ID.
         if !routes.is_empty() {
-            if node.get("availableRoutes").is_some() || node.get("approvedRoutes").is_some() {
+            if has_headscale_node_routes(node) {
                 if let Some(merged) =
                     merge_routes(node, "availableRoutes", "approvedRoutes", &routes)?
                 {
@@ -173,10 +182,17 @@ impl Mesh {
     }
 
     async fn approve_legacy_routes(&self, id: &str, requested: &BTreeSet<IpNet>) -> Result<()> {
-        let response = self.api.get(&["node", id, "routes"], &[]).await?;
+        let response = match self.api.get(&["node", id, "routes"], &[]).await {
+            Ok(response) => response,
+            // Modern Headscale omitted its empty route lists on this node.
+            Err(error) if endpoint_unavailable(&error) => {
+                anyhow::bail!("subnet route is not advertised by this device");
+            }
+            Err(error) => return Err(error),
+        };
         let mut advertised = BTreeMap::new();
-        for route in array(&response, "routes")? {
-            if route["advertised"].as_bool() != Some(true) {
+        for route in proto_array(&response, "routes")? {
+            if !proto_bool(&route["advertised"])? {
                 continue;
             }
             ensure!(
@@ -190,9 +206,7 @@ impl Mesh {
             let route_id = identifier(&route["id"])
                 .filter(|id| id.parse::<u64>().is_ok_and(|id| id > 0))
                 .context("invalid Headscale route ID")?;
-            let enabled = route["enabled"]
-                .as_bool()
-                .context("missing Headscale route state")?;
+            let enabled = proto_bool(&route["enabled"])?;
             ensure!(
                 advertised.insert(prefix, (route_id, enabled)).is_none(),
                 "duplicate Headscale subnet route"
@@ -254,28 +268,34 @@ impl Mesh {
                 &["preauthkey"],
                 query.as_ref().map_or(&[], |query| query.as_slice()),
             )
-            .await?;
-        let mut matching = array(&keys, "preAuthKeys")?
+            .await
+            .with_context(|| {
+                if query.is_none() {
+                    "Headscale pre-auth key listing failed; v0.23–0.27 require HEADSCALE_PREAUTH_USER"
+                } else {
+                    "Headscale pre-auth key listing failed for the configured owner"
+                }
+            })?;
+        let mut matching = proto_array(&keys, "preAuthKeys")?
             .iter()
             .filter(|key| identifier(&key["id"]).as_deref() == Some(id));
-        let key = matching.next().context(
-            "Headscale pre-auth key not found; older servers require HEADSCALE_PREAUTH_USER",
-        )?;
+        let key = matching
+            .next()
+            .context("Headscale pre-auth key ID not found")?;
         ensure!(
             matching.next().is_none(),
             "duplicate Headscale pre-auth key ID"
         );
         let body = if let Some(user) = &self.legacy_key_user {
-            let key_user = if let Some(name) = key["user"].as_str() {
-                name
+            let owner_matches = if let Some(name) = key["user"].as_str() {
+                // v0.23–0.25 use the user name as a protobuf string.
+                name == user
             } else {
-                ensure!(
-                    identifier(&key["user"]["id"]).as_deref() == Some(user),
-                    "Headscale key belongs to another user"
-                );
-                user
+                // v0.26–0.27 use uint64; ProtoJSON encodes it as a decimal string.
+                user.parse::<u64>().is_ok_and(|id| id > 0)
+                    && identifier(&key["user"]["id"]).as_deref() == Some(user)
             };
-            ensure!(key_user == user, "Headscale key belongs to another user");
+            ensure!(owner_matches, "Headscale key belongs to another user");
             let secret = key["key"]
                 .as_str()
                 .filter(|secret| !secret.is_empty())
@@ -296,11 +316,6 @@ fn merge_routes(
     enabled: &str,
     requested: &BTreeSet<IpNet>,
 ) -> Result<Option<BTreeSet<IpNet>>> {
-    // A missing enabled list is not evidence that no routes are approved.
-    ensure!(
-        state[enabled].is_array(),
-        "backend did not report the enabled route list"
-    );
     let advertised = networks(&state[advertised])?;
     ensure!(
         requested.is_subset(&advertised),

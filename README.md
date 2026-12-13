@@ -20,7 +20,7 @@ The schema export needs no configuration or backend. CI checks the SDK's 780-tok
 | `TAILSCALE_OAUTH_CLIENT_ID`, `TAILSCALE_OAUTH_CLIENT_SECRET` | OAuth client credentials. Access tokens are cached, refreshed before expiry, and refreshed once on HTTP 401. |
 | `HEADSCALE_URL`, `HEADSCALE_API_KEY` | Required for Headscale. Set the HTTPS server URL without `/api/v1` and a Headscale API key. |
 | `HEADSCALE_CA_CERT_PATH` | Optional PEM CA bundle for a private Headscale CA. TLS still verifies the server name and certificate. |
-| `HEADSCALE_PREAUTH_USER` | Required for pre-auth key expiry on Headscale v0.23–0.27. Set the owner name for v0.23–0.25, or the numeric user ID for v0.26–0.27. Omit for v0.28+, where expiry uses the pre-auth key ID directly. |
+| `HEADSCALE_PREAUTH_USER` | Required for pre-auth key expiry on Headscale v0.23–0.27. Set the exact owner name for v0.23–0.25 or the numeric **user ID** (not the login name or key ID) for v0.26–0.27, including v0.27.1. Omit for v0.28+, which uses ID-only expiry. |
 | `HEADSCALE_DNS_SNAPSHOT` | Optional path to an operator-maintained JSON projection of Headscale DNS settings. Omit for `dns: null`. See below. |
 | `TAILSCALE_LOCAL_SOCKET` | Optional readable Unix socket, e.g. `/var/run/tailscale/tailscaled.sock`. Uses tailscaled's read-only status JSON; no subprocess is needed. |
 | `TAILSCALE_ALLOW_MUTATIONS` | `true` enables the two write tools. Default `false`. Configure `fenod` `require_approval` before enabling. |
@@ -69,9 +69,11 @@ For Headscale, pass `TAILSCALE_DIALECT=headscale` and the Headscale URL through 
 | `inspect_device_and_routes` | `device_id_or_name`: exact ID or unique name. Returns days until key expiry and, where available, control-plane DERP measurements and matching local peer relay/direct status. Headscale may omit OS, client version and detailed latency. |
 | `get_dns_and_acl_summary` | Reads MagicDNS, split DNS, global resolvers and search paths; returns policy tag names and ACL/grant/SSH counts and SSH action totals. |
 | `authorize_or_tag_device` | `device_id`, optional `authorized: true` and/or `approve_routes` (up to 32 non-default advertised CIDRs). Tailscale device approval is separate from Tailnet Lock signing. Headscale's API lists registered nodes only: `authorized: true` confirms existing registration; new enrollment is handled in Headscale's native flow. Both dialects support advertised subnet route approval. |
-| `revoke_or_disable_key` | `key_id` is a non-secret ID from the administrator's control plane. Tailscale revokes only verified `auth` keys; Headscale expires only verified pre-auth keys. |
+| `revoke_or_disable_key` | `key_id` is a non-secret ID from the administrator's control plane. Tailscale revokes only verified `auth` keys. Headscale v0.23–0.27 lists keys for the configured owner, matches the exact key ID, verifies its owner, and sends the returned key secret only to Headscale's expiry API. The secret is never a tool argument or result. |
 
 There are no ACL/DNS edits, tag changes, device deauthorization, default-route approvals, node-key revocation, or control credential revocation. Route approval preserves routes already approved at the time of the request. The plugin serializes writes in its own process; avoid concurrent route edits by another administrator because the modern APIs replace the route list and offer no compare-and-swap. A device approval followed by route approval, or a batch of legacy Headscale route approvals, can partially succeed. Read back the device state before retrying.
+
+Headscale v0.23–0.25 stores routes separately. When a Headscale node list omits all route fields, the plugin checks the legacy route endpoint; a missing endpoint on v0.26+ means there are no routes in that snapshot. Omitted protobuf booleans such as `online` or legacy route `enabled` are false, and an omitted `approvedRoutes` list is empty.
 
 Headscale doesn't expose server DNS configuration through its REST API. For DNS parity, export the settings to a local JSON file containing only the DNS projection, for example:
 

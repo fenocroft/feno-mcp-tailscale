@@ -10,9 +10,12 @@ mod tests;
 use std::{collections::BTreeMap, env, path::PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
-use devices::{Device, Dialect, array, identifier, items, parse_network, valid_id};
+use devices::{
+    Device, Dialect, array, has_headscale_node_routes, identifier, items, parse_network,
+    proto_array, proto_bool, valid_id,
+};
 use feno_plugin_sdk::{ToolPlugin, events::CursorCodec};
-use http::{Api, Auth, OAuth, check_status, client_builder, read_json, send};
+use http::{Api, Auth, OAuth, check_status, client_builder, endpoint_unavailable, read_json, send};
 use reqwest::{Client, Url};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -177,7 +180,10 @@ impl Mesh {
             ),
             Dialect::Headscale => (self.api.get(&["node"], &[]).await?, "nodes"),
         };
-        let raw = array(&response, field)?;
+        let raw = match self.dialect {
+            Dialect::Tailscale => array(&response, field)?,
+            Dialect::Headscale => proto_array(&response, field)?,
+        };
         let mut devices = BTreeMap::new();
         for value in raw {
             let device = Device::decode(value, self.dialect)?;
@@ -186,15 +192,18 @@ impl Mesh {
                 "backend returned duplicate device ID"
             );
         }
-        // v0.23–0.25 store routes separately; newer list responses include the route fields.
+        // v0.23–0.25 store routes separately. Newer node responses can omit all
+        // route fields when empty, so a removed legacy endpoint is expected here.
         if matches!(self.dialect, Dialect::Headscale)
             && !raw.is_empty()
-            && raw.iter().all(|node| {
-                node.get("availableRoutes").is_none() && node.get("approvedRoutes").is_none()
-            })
+            && !raw.iter().any(has_headscale_node_routes)
         {
-            let response = self.api.get(&["routes"], &[]).await?;
-            for route in array(&response, "routes")? {
+            let response = match self.api.get(&["routes"], &[]).await {
+                Ok(response) => response,
+                Err(error) if endpoint_unavailable(&error) => return Ok(devices),
+                Err(error) => return Err(error),
+            };
+            for route in proto_array(&response, "routes")? {
                 let Some(node_id) = identifier(&route["node"]["id"]) else {
                     continue;
                 };
@@ -205,10 +214,10 @@ impl Mesh {
                     .as_str()
                     .and_then(parse_network)
                     .context("invalid Headscale route")?;
-                if route["advertised"].as_bool() == Some(true) {
+                if proto_bool(&route["advertised"])? {
                     device.advertised.insert(prefix);
                 }
-                if route["enabled"].as_bool() == Some(true) {
+                if proto_bool(&route["enabled"])? {
                     device.enabled.insert(prefix);
                 }
             }

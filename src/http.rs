@@ -51,6 +51,15 @@ impl std::fmt::Display for HttpStatus {
 
 impl std::error::Error for HttpStatus {}
 
+pub(crate) fn endpoint_unavailable(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<HttpStatus>().is_some_and(|status| {
+        matches!(
+            status.0,
+            StatusCode::NOT_FOUND | StatusCode::NOT_IMPLEMENTED
+        )
+    })
+}
+
 pub(crate) fn client_builder() -> ClientBuilder {
     Client::builder()
         .no_proxy()

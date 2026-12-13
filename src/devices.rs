@@ -41,9 +41,9 @@ impl Device {
         };
         let expiry = if headscale { "expiry" } else { "expires" };
         let online = if headscale {
-            "online"
+            Some(proto_bool(&value["online"])?)
         } else {
-            "connectedToControl"
+            value["connectedToControl"].as_bool()
         };
         let ips = if headscale {
             "ipAddresses"
@@ -84,7 +84,7 @@ impl Device {
                 .filter_map(text)
                 .filter(|tag| tag.starts_with("tag:"))
                 .collect(),
-            online: value[online].as_bool(),
+            online,
             last_seen: timestamp(&value["lastSeen"]),
             authorized: if headscale {
                 Some(true)
@@ -186,6 +186,28 @@ pub(crate) fn array<'a>(value: &'a Value, key: &str) -> Result<&'a [Value]> {
         .as_array()
         .map(Vec::as_slice)
         .context("control response is missing a required list")
+}
+
+/// ProtoJSON can omit default scalar and repeated fields.
+pub(crate) fn proto_bool(value: &Value) -> Result<bool> {
+    if value.is_null() {
+        return Ok(false);
+    }
+    value.as_bool().context("invalid Headscale boolean")
+}
+
+pub(crate) fn proto_array<'a>(value: &'a Value, key: &str) -> Result<&'a [Value]> {
+    ensure!(value.is_object(), "invalid Headscale response");
+    if value[key].is_null() {
+        return Ok(&[]);
+    }
+    array(value, key)
+}
+
+pub(crate) fn has_headscale_node_routes(node: &Value) -> bool {
+    ["availableRoutes", "approvedRoutes", "subnetRoutes"]
+        .iter()
+        .any(|field| node.get(field).is_some())
 }
 
 pub(crate) fn identifier(value: &Value) -> Option<String> {
